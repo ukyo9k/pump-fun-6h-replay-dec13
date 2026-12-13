@@ -45,8 +45,8 @@ when several independent signs of real demand line up at once:
 
 ## Layout
 
-- `main.py` — the bot (Python 3, standard library only).
-- `vendor/makefun_bot.py` — the make.fun replay protocol shim from the
+- `main.ts` — the bot (Node 22 TypeScript, zero dependencies).
+- `vendor/makefun-bot.ts` — the make.fun replay protocol shim from the
   competition kit, vendored unchanged.
 
 The bot is fully deterministic: no clock, no network, no randomness, no

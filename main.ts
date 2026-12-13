@@ -30,32 +30,33 @@ const SELL_SLIPPAGE_BPS = 1500;
 const PANIC_SLIPPAGE_BPS = 3000;
 
 // --- exits (ratios to entry price) -----------------------------------------
-const TAKE_PROFIT = 1.24;
-const STOP_LOSS = 0.86;
-const TRAIL_ARM = 1.12; // trailing exit arms once up 12%
-const TRAIL_GIVEBACK = 0.9; // ...and fires on a 10% fall from the peak
-const MAX_HOLD_SLOTS = 1500; // ~10 minutes at 0.4s slots
-const STALL_SLOTS = 600; // no progress by here + weak tape -> leave
+const TAKE_PROFIT = 1.08;
+const STOP_LOSS = 0.94;
+const TRAIL_ARM = 1.04; // trailing exit arms once up 4%
+const TRAIL_GIVEBACK = 0.97; // ...and fires on a 3% fall from the peak
+const MAX_HOLD_SLOTS = 450; // ~3 minutes at 0.4s slots
+const STALL_SLOTS = 240; // no progress by here + weak tape -> leave
 
 // --- entry filters -----------------------------------------------------------
-const MIN_REAL_RESERVE = 3 * SOL; // curve must already hold real SOL demand
+const MIN_REAL_RESERVE = 8 * SOL; // curve must already hold real SOL demand
 const MAX_REAL_RESERVE = 62 * SOL; // late-curve coins are exit liquidity, skip
-const MIN_TRADES = 28;
-const MIN_BUYERS = 13; // distinct buyers in the lookback window
+const MIN_TRADES = 70;
+const MIN_BUYERS = 30; // distinct buyers in the lookback window
 const LOOKBACK_SLOTS = 900;
 const SHORT_SLOTS = 180;
-const MIN_BUY_SHARE = 0.64; // buy SOL / all SOL in lookback
-const MIN_NET_BUY = 1_200_000_000; // 1.2 SOL net buying in lookback
-const MAX_SINGLE_BUYER_SHARE = 0.38; // one wallet dominating = bundle/wash risk
-const MIN_RISE = 1.22; // price vs lookback start
-const MAX_RISE = 3.4; // beyond this it is a blow-off, not a trend
-const MIN_SHORT_RISE = 1.03;
-const MAX_SHORT_RISE = 1.85;
+const MIN_BUY_SHARE = 0.78; // buy SOL / all SOL in lookback
+const MIN_NET_BUY = 4_000_000_000; // 4 SOL net buying in lookback
+const MAX_SINGLE_BUYER_SHARE = 0.22; // one wallet dominating = bundle/wash risk
+const MIN_RISE = 1.6; // price vs lookback start
+const MAX_RISE = 2.4; // beyond this it is a blow-off, not a trend
+const MIN_SHORT_RISE = 1.06;
+const MAX_SHORT_RISE = 1.5;
 
 // --- pacing toward the 20-coin guardrail -------------------------------------
 const TARGET_COINS = 24; // aim past 20 so a few failed fills still clear it
 const PACE_SOFT_SLOT = 14_000; // behind pace after this: loosen a little
-const PACE_HARD_SLOT = 30_000; // still behind: small, loose trades only
+const PACE_HARD_SLOT = 30_000; // still behind: small, looser trades only
+const PACE_DESPERATE_SLOT = 45_000; // ~5h in: guardrail first, tiny stakes
 const LOSS_BRAKE = 350_000_000; // down 0.35 SOL: halve stakes
 const LOSS_STOP = 700_000_000; // down 0.70 SOL: only pacing trades
 
@@ -263,9 +264,18 @@ function exitOrders(state: BotState, batch: Batch): OrderInput[] {
 
 /**
  * Return {score, strong} if the coin passes entry filters, else null.
- * `loosen` is 0 (strict), 1 (behind pace) or 2 (hard pacing): each step
- * trades a little signal quality for guardrail progress.
+ * `loosen` is 0 (strict), 1 (behind pace), 2 (hard pacing) or 3 (final-hour
+ * desperation): each step trades a little signal quality for guardrail
+ * progress, and only the last step drops to near-any active coin.
  */
+const LOOSEN_TABLE = [
+  // minReal, minTrades, minBuyers, minShare, minNet, maxBiggest, minRise
+  { real: MIN_REAL_RESERVE, trades: MIN_TRADES, buyers: MIN_BUYERS, share: MIN_BUY_SHARE, net: MIN_NET_BUY, biggest: MAX_SINGLE_BUYER_SHARE, rise: MIN_RISE },
+  { real: 5 * SOL, trades: 45, buyers: 20, share: 0.72, net: 2_500_000_000, biggest: 0.28, rise: 1.4 },
+  { real: 3 * SOL, trades: 28, buyers: 13, share: 0.65, net: 1_200_000_000, biggest: 0.36, rise: 1.2 },
+  { real: SOL, trades: 10, buyers: 6, share: 0.52, net: SOL / 5, biggest: 0.5, rise: 1.02 },
+];
+
 function scoreCandidate(
   state: BotState,
   coin: Coin,
@@ -274,28 +284,23 @@ function scoreCandidate(
 ): { score: number; strong: boolean } | null {
   const curve = state.curves.get(coin.mint);
   if (!curve || curve.complete || coin.complete || coin.creatorSold) return null;
+  const gate = LOOSEN_TABLE[loosen];
   const real = Number(curve.real_quote_reserves);
-  const minReal = loosen === 0 ? MIN_REAL_RESERVE : loosen === 1 ? 2 * SOL : SOL;
-  if (real < minReal || real > MAX_REAL_RESERVE) return null;
+  if (real < gate.real || real > MAX_REAL_RESERVE) return null;
   const stats = windowStats(coin, now, LOOKBACK_SLOTS);
   const short = windowStats(coin, now, SHORT_SLOTS);
-  const minTrades = loosen === 0 ? MIN_TRADES : loosen === 1 ? 18 : 10;
-  const minBuyers = loosen === 0 ? MIN_BUYERS : loosen === 1 ? 9 : 6;
-  if (stats.count < minTrades || stats.buyers < minBuyers) return null;
+  if (stats.count < gate.trades || stats.buyers < gate.buyers) return null;
   const tape = stats.buySol + stats.sellSol;
   if (tape <= 0) return null;
   const buyShare = stats.buySol / tape;
   const netBuy = stats.buySol - stats.sellSol;
-  const minShare = loosen === 0 ? MIN_BUY_SHARE : loosen === 1 ? 0.58 : 0.52;
-  const minNet = loosen === 0 ? MIN_NET_BUY : loosen === 1 ? SOL / 2 : SOL / 5;
-  if (buyShare < minShare || netBuy < minNet) return null;
-  if (stats.biggestShare > MAX_SINGLE_BUYER_SHARE + 0.07 * loosen) return null;
+  if (buyShare < gate.share || netBuy < gate.net) return null;
+  if (stats.biggestShare > gate.biggest) return null;
   const price = priceOf(state, coin.mint);
   if (price <= 0 || !stats.firstPrice || !short.firstPrice) return null;
   const rise = price / stats.firstPrice;
   const shortRise = price / short.firstPrice;
-  const minRise = loosen === 0 ? MIN_RISE : loosen === 1 ? 1.12 : 1.04;
-  if (rise < minRise || rise > MAX_RISE) return null;
+  if (rise < gate.rise || rise > MAX_RISE) return null;
   if (shortRise < MIN_SHORT_RISE - 0.02 * loosen || shortRise > MAX_SHORT_RISE) return null;
   // A fresh dump in the short window vetoes an otherwise pretty chart.
   const shortTape = short.buySol + short.sellSol;
@@ -307,7 +312,7 @@ function scoreCandidate(
     Math.min(netBuy / SOL, 6) / 6 -
     stats.biggestShare;
   const strong =
-    buyShare >= 0.72 && stats.buyers >= 20 && rise >= 1.45 && stats.biggestShare <= 0.25;
+    buyShare >= 0.82 && stats.buyers >= 36 && rise >= 1.8 && stats.biggestShare <= 0.18;
   return { score, strong };
 }
 
@@ -322,7 +327,8 @@ function entryOrders(
   const doneCoins = new Set([...roundTrips, ...state.positions.keys(), ...pendingBuy]).size;
   const behind = doneCoins < TARGET_COINS;
   let loosen = 0;
-  if (behind && elapsed >= PACE_HARD_SLOT) loosen = 2;
+  if (behind && elapsed >= PACE_DESPERATE_SLOT) loosen = 3;
+  else if (behind && elapsed >= PACE_HARD_SLOT) loosen = 2;
   else if (behind && elapsed >= PACE_SOFT_SLOT && doneCoins < 12) loosen = 1;
   const equity = equityEstimate(state);
   const loss = capital - equity;
@@ -347,7 +353,7 @@ function entryOrders(
   for (const cand of fresh) {
     if (slotsFree <= 0 || orders.length >= orderRoom) break;
     const cap = Number(state.maxBuyLamports(cand.mint));
-    let stake = loosen === 2 ? PACE_STAKE : cand.strong ? STRONG_STAKE : BASE_STAKE;
+    let stake = loosen >= 2 ? PACE_STAKE : cand.strong ? STRONG_STAKE : BASE_STAKE;
     if (loss >= LOSS_BRAKE) stake = Math.floor(stake / 2);
     if (equity > capital + 300_000_000) stake = Math.floor((stake * 2) / 3); // protect a good day
     const amount = Math.min(stake, Math.floor((cap * 9) / 10));
